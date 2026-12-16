@@ -48,6 +48,9 @@ conn.commit()
 api_key = os.getenv("GEMINI_API_KEY", "").strip()
 client = genai.Client(api_key=api_key)
 
+# Fallback models if primary hits a 503 traffic spike
+MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+
 batch_num = 0
 while True:
     cursor.execute("""
@@ -58,7 +61,7 @@ while True:
         WHERE s.destination IS NOT NULL
           AND TRIM(s.destination) <> ''
           AND e.raw_destination IS NULL
-        LIMIT 50;
+        LIMIT 100;
     """)
     raw_destinations = [row[0] for row in cursor.fetchall()]
 
@@ -81,10 +84,11 @@ Raw destinations:
 """
 
     success = False
-    for attempt in range(3):
+    for attempt in range(5):
+        model_name = MODELS[attempt % len(MODELS)]
         try:
             response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
+                model=model_name,
                 contents=prompt,
                 config={
                     "response_mime_type": "application/json",
@@ -111,16 +115,21 @@ Raw destinations:
                     ),
                 )
             conn.commit()
-            print(f"   ✅ Saved {len(enriched)} rows. Sleeping 4s...")
-            time.sleep(4)
+            print(f"   ✅ Saved {len(enriched)} rows via {model_name}. Sleeping 3s...")
+            time.sleep(3)
             success = True
             break
 
         except APIError as e:
-            if e.code == 503 and attempt < 2:
-                wait = 5 * (2**attempt)
-                print(f"   ⏳ Server busy (503). Retrying in {wait}s...")
+            if e.code in (429, 503) and attempt < 4:
+                wait = 4 * (attempt + 1)
+                print(
+                    f"   ⏳ {model_name} busy ({e.code}). Switching model & retrying in {wait}s..."
+                )
                 time.sleep(wait)
+            elif e.code == 404:
+                # Skip retired model immediately without waiting
+                continue
             else:
                 print(
                     f"⚠️ Stopping cleanly ({e.code}: {e.message}). Progress saved in Postgres!"
